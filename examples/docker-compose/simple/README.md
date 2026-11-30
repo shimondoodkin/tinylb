@@ -20,7 +20,7 @@ Open `http://localhost:8080/_lb/` for the live stats dashboard.
 
 ## Building the image from source
 
-The compose file pulls `doodkin/tinylb:0.1.0` from Docker Hub. If you want
+The compose file pulls `doodkin/tinylb:0.3.0` from Docker Hub. If you want
 to build the image from the current checkout (e.g. for a development
 version), replace the `image:` line with a build context pointing at the
 repo root:

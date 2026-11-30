@@ -1,11 +1,14 @@
 services:
   lb:
-    image: doodkin/tinylb:0.1.0
+    image: doodkin/tinylb:0.3.0
     container_name: tinylb
     ports:
       - "8080:8080"
     volumes:
-      - ./lb.toml:/etc/tinylb/lb.toml:ro
+      # Mount the directory, not the single file: editors that save by
+      # rename (vim, sed -i, ...) replace the inode, and a single-file bind
+      # mount keeps showing the container the old file.
+      - .:/etc/tinylb:ro
     command: ["/usr/local/bin/tinylb", "/etc/tinylb/lb.toml"]
     depends_on:
       - backend-a

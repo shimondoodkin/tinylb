@@ -4,8 +4,17 @@
 # save it — tinylb polls the file every 10 seconds and reloads on
 # mtime change (this is the only reload mechanism on Windows).
 #
-# What reloads live: backends, drain flags, max_connections, TLS certs.
-# What requires a restart: server.bind, server.tls_cert/tls_key paths.
+# What reloads live: routes, backends, drain flags, max_connections,
+# health_path, TLS certs.
+# What requires a restart: server.bind, server.connect_timeout_secs,
+# server.tls_cert/tls_key paths, [health], [stats], [log] file settings.
+#
+# A config that fails to parse or validate is rejected with a logged error;
+# the previous config keeps running. Reloads never close open connections.
+#
+# Docker: bind-mount the DIRECTORY holding this file (-v /srv/tinylb:/etc/tinylb:ro),
+# not the file itself -- editors that save via rename are invisible through
+# a single-file mount.
 
 [server]
 # TCP listen address. Required.
@@ -17,8 +26,13 @@ bind = "0.0.0.0:8080"
 # tls_cert = "/etc/letsencrypt/live/example.com/fullchain.pem"
 # tls_key  = "/etc/letsencrypt/live/example.com/privkey.pem"
 
+# TCP connect timeout to backends (default 5). A dead or firewalled backend
+# returns 502 after this long instead of hanging.
+# connect_timeout_secs = 5
+
 [health]
-# How often to health-check each backend (HTTP GET to the backend root).
+# How often to health-check each backend (HTTP GET to the backend root, or
+# to health_path if set on the route/backend -- see below).
 interval_secs = 10
 # HTTP timeout per health-check request.
 timeout_secs = 3
@@ -37,15 +51,26 @@ unhealthy_cooldown_secs = 15
 # suppressed=N count. 0 = log every error. Hot-reloadable.
 # error_summary_secs = 60
 
+# Stats endpoints /_lb/ (dashboard) and /_lb/stats (JSON). By default they are
+# served on the main listener, for every host -- i.e. publicly reachable.
+# [stats]
+# enabled = false             # remove them entirely
+# bind = "127.0.0.1:9090"     # or serve them only on this private listener
+
 # One [[routes]] block per Host header you want to handle.
 # Requests whose Host header doesn't match any route get 404.
 
 [[routes]]
 host = "example.com"
+# Health-check path for this route's backends. Default: the backend URL as
+# written (its root "/"). Point it at a cheap endpoint if "/" is heavy.
+# health_path = "/api/health"
 [[routes.backends]]
 url = "http://backend-a:8080"
 max_connections = 5000      # default: 5000
 drain = false               # set true to stop routing new conns here
+                            # (open WebSockets/SSE stay open until closed)
+# health_path = "/healthz"  # per-backend override of the route's health_path
 
 [[routes.backends]]
 url = "http://backend-b:8080"

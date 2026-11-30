@@ -6,6 +6,52 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-11-30
+
+### Added
+- `health_path` on `[[routes]]` and `[[routes.backends]]` (backend wins):
+  health checks GET this path, e.g. `/api/health`, instead of the backend
+  root. Hot-reloadable. Unset keeps the old behaviour.
+- `[stats]` section: `enabled = false` removes `/_lb/` and `/_lb/stats`;
+  `bind = "127.0.0.1:9090"` serves them only on a separate listener so they
+  aren't reachable through the public one.
+- `server.connect_timeout_secs` (default 5): a backend that drops SYNs now
+  fails with 502 after this long instead of hanging ~2 minutes.
+- SIGTERM/SIGINT handling: as PID 1 in Docker, tinylb ignored SIGTERM, so
+  `docker stop` waited 10s for SIGKILL. It now exits immediately.
+- Docker image is published for `linux/amd64` and `linux/arm64`.
+- End-to-end test suite (`tests/e2e.rs`) running the real binary: long-lived
+  WS/SSE across drain/removal/idle, reloads under HTTP+WS load, mtime-poll
+  reload, health_path, forwarded headers, all-backends-down, stats options.
+
+### Changed
+- WebSocket upgrades are now forwarded to the backend as a real upgrade
+  request with **all client headers** (cookies, Authorization,
+  CF-Connecting-IP, Sec-WebSocket-Protocol/-Extensions, ...) and then tunneled
+  byte-for-byte. Before, tinylb answered `101` itself, then dialed the backend
+  with only `X-Forwarded-For`: other client headers never reached the
+  backend, the subprotocol was echoed back without the backend choosing it,
+  and an unreachable or rejecting backend showed up as an instant close
+  after a successful `101`. Now the client gets the backend's own `101`, its
+  error status (e.g. `401`), or `502` if it can't be reached.
+- `X-Forwarded-Proto` is `https` only when tinylb terminated TLS. On a
+  plaintext listener an incoming value (e.g. from cloudflared) is kept,
+  otherwise it is `http`. It used to be hard-coded to `https`.
+- A config with no `[[routes]]`, a route with no backends, or a
+  non-absolute backend URL is rejected (on reload the previous config stays
+  live). Before, `routes = []` was accepted on reload and emptied the routing
+  table.
+- The SIGHUP handler is installed once at startup: a SIGHUP in the window
+  between reloads could be missed, and one sent during startup killed the
+  process.
+- The config mtime poll also compares file size.
+- Examples mount the config directory instead of the single `lb.toml` file.
+
+### Fixed
+- `X-Forwarded-For` got `ip:port` appended instead of just the IP.
+- Headers named in a client's `Connection:` header are now stripped (RFC 9110).
+
+
 ## [0.2.2] — 2026-11-01
 
 ### Added
@@ -70,7 +116,8 @@ where it has been running in production for several months.
 - Stats JSON endpoint at `/_lb/stats` and HTML dashboard at `/_lb/`.
 - Release binaries for Linux x86_64 (glibc and static-musl) and Windows x86_64.
 
-[Unreleased]: https://github.com/shimondoodkin/tinylb/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/shimondoodkin/tinylb/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/shimondoodkin/tinylb/releases/tag/v0.3.0
 [0.2.2]: https://github.com/shimondoodkin/tinylb/releases/tag/v0.2.2
 [0.2.1]: https://github.com/shimondoodkin/tinylb/releases/tag/v0.2.1
 [0.2.0]: https://github.com/shimondoodkin/tinylb/releases/tag/v0.2.0

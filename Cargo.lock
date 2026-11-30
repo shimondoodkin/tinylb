@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "tinylb"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1225,7 +1225,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "tungstenite",
 ]
 
 [[package]]

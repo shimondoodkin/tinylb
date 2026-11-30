@@ -2,7 +2,6 @@ mod backends;
 mod config;
 mod http_proxy;
 mod logfile;
-mod proxy;
 mod stats;
 mod throttle;
 mod tls;
@@ -10,23 +9,26 @@ mod tls;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use backends::BackendRegistry;
 use config::LbConfig;
+use http_proxy::{status_response, ConnInfo, HttpClient};
 use stats::Stats;
 use throttle::ErrorThrottle;
 use tls::ReloadableCertResolver;
@@ -34,7 +36,6 @@ use tls::ReloadableCertResolver;
 /// Process-wide throttles for errors that aren't tied to one backend.
 static ACCEPT_ERRORS: ErrorThrottle = ErrorThrottle::new();
 static CONN_ERRORS: ErrorThrottle = ErrorThrottle::new();
-static UPGRADE_ERRORS: ErrorThrottle = ErrorThrottle::new();
 
 fn env_filter() -> tracing_subscriber::EnvFilter {
     tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "tinylb=info".into())
@@ -101,13 +102,25 @@ fn main() {
     rt.block_on(run(initial_config, config_path));
 }
 
+/// Shared, immutable-after-startup state for request handling.
+struct Ctx {
+    registry: Arc<BackendRegistry>,
+    http_client: HttpClient,
+    stats: Arc<Stats>,
+    /// Serve `/_lb/` and `/_lb/stats` on the main traffic listener.
+    stats_on_main: bool,
+    connect_timeout: Duration,
+}
+
 async fn run(initial_config: LbConfig, config_path: PathBuf) {
+    // Register for SIGHUP before anything else: until a handler exists, a
+    // SIGHUP's default action terminates the process.
+    let sighup = SighupListener::new();
+
     let registry = Arc::new(
         BackendRegistry::new(&initial_config.routes)
             .expect("Invalid route configuration at startup"),
     );
-
-    let (health_tx, _health_rx) = watch::channel(initial_config.health.clone());
 
     // Spawn health check loop
     let health_registry = Arc::clone(&registry);
@@ -124,9 +137,13 @@ async fn run(initial_config: LbConfig, config_path: PathBuf) {
         stats::sample_loop(stats_registry, stats_clone).await;
     });
 
-    // Build shared HTTP client for proxying (connection pooling)
-    let http_client: Client<hyper_util::client::legacy::connect::HttpConnector, Incoming> =
-        Client::builder(TokioExecutor::new()).build_http();
+    // Shared HTTP client for proxying (connection pooling). The connect
+    // timeout makes requests to a dead/blackholed backend fail fast with 502.
+    let connect_timeout = Duration::from_secs(initial_config.server.connect_timeout_secs);
+    let mut connector = HttpConnector::new();
+    connector.set_connect_timeout(Some(connect_timeout));
+    connector.set_nodelay(true);
+    let http_client: HttpClient = Client::builder(TokioExecutor::new()).build(connector);
 
     // Build TLS acceptor if configured
     let (tls_acceptor, tls_resolver) = match (
@@ -157,12 +174,39 @@ async fn run(initial_config: LbConfig, config_path: PathBuf) {
         }
     };
 
+    // Stats endpoints: on the main listener (default), on their own
+    // listener, or nowhere.
+    let stats_cfg = &initial_config.stats;
+    let stats_on_main = stats_cfg.enabled && stats_cfg.bind.is_none();
+    if stats_cfg.enabled {
+        if let Some(bind) = &stats_cfg.bind {
+            let addr: SocketAddr = bind.parse().expect("Invalid stats.bind address");
+            let listener = TcpListener::bind(addr)
+                .await
+                .expect("Failed to bind stats listener");
+            info!(addr = %addr, "Stats endpoints (/_lb/, /_lb/stats) on separate listener");
+            tokio::spawn(stats_accept_loop(listener, Arc::clone(&stats)));
+        } else {
+            info!("Stats endpoints (/_lb/, /_lb/stats) served on the main listener");
+        }
+    } else {
+        info!("Stats endpoints disabled");
+    }
+
+    let ctx = Arc::new(Ctx {
+        registry: Arc::clone(&registry),
+        http_client,
+        stats,
+        stats_on_main,
+        connect_timeout,
+    });
+
     // Spawn config reload handler (polls every 10s + SIGHUP)
     let reload_registry = Arc::clone(&registry);
     let reload_path = config_path.clone();
     let reload_resolver = tls_resolver.clone();
     tokio::spawn(async move {
-        config_reload_loop(&reload_path, &reload_registry, &health_tx, reload_resolver.as_deref()).await;
+        config_reload_loop(&reload_path, &reload_registry, reload_resolver.as_deref(), sighup).await;
     });
 
     // Bind TCP listener
@@ -178,73 +222,31 @@ async fn run(initial_config: LbConfig, config_path: PathBuf) {
 
     info!(addr = %addr, "Listening for connections");
 
-    // Accept loop
-    match tls_acceptor {
-        Some(acceptor) => accept_loop_tls(listener, acceptor, registry, http_client, stats).await,
-        None => accept_loop_plain(listener, registry, http_client, stats).await,
+    tokio::select! {
+        _ = accept_loop(listener, tls_acceptor, ctx) => {}
+        sig = shutdown_signal() => {
+            info!(signal = sig, "Shutting down");
+            std::process::exit(0);
+        }
     }
 }
 
-/// Accept loop with TLS termination.
-async fn accept_loop_tls(
-    listener: TcpListener,
-    acceptor: TlsAcceptor,
-    registry: Arc<BackendRegistry>,
-    http_client: Client<hyper_util::client::legacy::connect::HttpConnector, Incoming>,
-    stats: Arc<Stats>,
-) {
-    loop {
-        let (tcp_stream, peer_addr) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                accept_error_backoff(e).await;
-                continue;
-            }
-        };
-
-        let acceptor = acceptor.clone();
-        let registry = Arc::clone(&registry);
-        let http_client = http_client.clone();
-        let stats = Arc::clone(&stats);
-        let peer = peer_addr.to_string();
-
-        tokio::spawn(async move {
-            let tls_stream = match acceptor.accept(tcp_stream).await {
-                Ok(s) => s,
-                Err(e) => {
-                    debug!(peer = %peer, error = %e, "TLS handshake failed");
-                    return;
-                }
-            };
-
-            let io = TokioIo::new(tls_stream);
-            let registry = Arc::clone(&registry);
-            let http_client = http_client.clone();
-            let stats = Arc::clone(&stats);
-            let peer = peer.clone();
-
-            let service = service_fn(move |req: Request<Incoming>| {
-                let registry = Arc::clone(&registry);
-                let http_client = http_client.clone();
-                let stats = Arc::clone(&stats);
-                let peer = peer.clone();
-                async move { handle_request(req, &registry, &peer, http_client, &stats).await }
-            });
-
-            if let Err(e) = http1::Builder::new()
-                .serve_connection(io, service)
-                .with_upgrades()
-                .await
-            {
-                let msg = e.to_string();
-                if !msg.contains("early eof")
-                    && !msg.contains("connection reset")
-                    && !msg.contains("broken pipe")
-                {
-                    throttled!(CONN_ERRORS, error, error = %e, "HTTP connection error");
-                }
-            }
-        });
+/// Resolves on SIGTERM or SIGINT. Without this, tinylb running as PID 1 in a
+/// container ignores SIGTERM and `docker stop` has to wait for SIGKILL.
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = term.recv() => "SIGTERM",
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "Ctrl-C"
     }
 }
 
@@ -253,87 +255,117 @@ async fn accept_loop_tls(
 /// a pause spins the CPU and floods the log.
 async fn accept_error_backoff(e: std::io::Error) {
     throttled!(ACCEPT_ERRORS, error, error = %e, "Failed to accept TCP connection");
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
-/// Accept loop without TLS (plaintext).
-async fn accept_loop_plain(
-    listener: TcpListener,
-    registry: Arc<BackendRegistry>,
-    http_client: Client<hyper_util::client::legacy::connect::HttpConnector, Incoming>,
-    stats: Arc<Stats>,
-) {
+/// Main accept loop, with optional TLS termination.
+async fn accept_loop(listener: TcpListener, acceptor: Option<TlsAcceptor>, ctx: Arc<Ctx>) {
     loop {
-        let (stream, peer_addr) = match listener.accept().await {
+        let (tcp_stream, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
                 accept_error_backoff(e).await;
                 continue;
             }
         };
-
-        let registry = Arc::clone(&registry);
-        let http_client = http_client.clone();
-        let stats = Arc::clone(&stats);
-        let peer = peer_addr.to_string();
+        let _ = tcp_stream.set_nodelay(true);
+        let ctx = Arc::clone(&ctx);
+        let acceptor = acceptor.clone();
 
         tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let registry = Arc::clone(&registry);
-            let http_client = http_client.clone();
-            let stats = Arc::clone(&stats);
-            let peer = peer.clone();
-
-            let service = service_fn(move |req: Request<Incoming>| {
-                let registry = Arc::clone(&registry);
-                let http_client = http_client.clone();
-                let stats = Arc::clone(&stats);
-                let peer = peer.clone();
-                async move { handle_request(req, &registry, &peer, http_client, &stats).await }
-            });
-
-            if let Err(e) = http1::Builder::new()
-                .serve_connection(io, service)
-                .with_upgrades()
-                .await
-            {
-                let msg = e.to_string();
-                if !msg.contains("early eof") && !msg.contains("connection reset") {
-                    throttled!(CONN_ERRORS, error, error = %e, "HTTP connection error");
-                }
+            match acceptor {
+                Some(acceptor) => match acceptor.accept(tcp_stream).await {
+                    Ok(tls_stream) => serve_connection(tls_stream, ConnInfo { peer, tls: true }, ctx).await,
+                    Err(e) => debug!(peer = %peer, error = %e, "TLS handshake failed"),
+                },
+                None => serve_connection(tcp_stream, ConnInfo { peer, tls: false }, ctx).await,
             }
         });
     }
 }
 
+async fn serve_connection<S>(stream: S, conn: ConnInfo, ctx: Arc<Ctx>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(move |req: Request<Incoming>| {
+        let ctx = Arc::clone(&ctx);
+        async move { handle_request(req, &ctx, conn).await }
+    });
+
+    if let Err(e) = http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await
+    {
+        let msg = e.to_string();
+        if !msg.contains("early eof")
+            && !msg.contains("connection reset")
+            && !msg.contains("broken pipe")
+        {
+            throttled!(CONN_ERRORS, error, error = %e, "HTTP connection error");
+        }
+    }
+}
+
+/// Accept loop for the separate stats listener: serves only `/_lb/*`.
+async fn stats_accept_loop(listener: TcpListener, stats: Arc<Stats>) {
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                accept_error_backoff(e).await;
+                continue;
+            }
+        };
+        let stats = Arc::clone(&stats);
+        tokio::spawn(async move {
+            let service = service_fn(move |req: Request<Incoming>| {
+                let stats = Arc::clone(&stats);
+                async move {
+                    Ok::<_, hyper::Error>(
+                        stats_response(req.uri().path(), &stats)
+                            .unwrap_or_else(|| status_response(StatusCode::NOT_FOUND)),
+                    )
+                }
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+
+/// The `/_lb/stats` JSON or `/_lb/` dashboard, if `path` is one of them.
+fn stats_response(path: &str, stats: &Stats) -> Option<Response<BoxBody<Bytes, hyper::Error>>> {
+    let (content_type, body): (&str, Bytes) = match path {
+        "/_lb/stats" => ("application/json", Bytes::from(stats.to_json())),
+        "/_lb/" | "/_lb" => ("text/html; charset=utf-8", Bytes::from(stats::dashboard_html())),
+        _ => return None,
+    };
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", content_type);
+    if path == "/_lb/stats" {
+        builder = builder.header("Access-Control-Allow-Origin", "*");
+    }
+    Some(
+        builder
+            .body(http_body_util::Full::new(body).map_err(|never| match never {}).boxed())
+            .unwrap(),
+    )
+}
+
 /// Handle an incoming HTTP request. Routes by Host header to the appropriate backend group.
 async fn handle_request(
-    mut req: Request<Incoming>,
-    registry: &BackendRegistry,
-    peer: &str,
-    http_client: Client<hyper_util::client::legacy::connect::HttpConnector, Incoming>,
-    stats: &Stats,
+    req: Request<Incoming>,
+    ctx: &Ctx,
+    conn: ConnInfo,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
-    // Stats endpoints
-    let path = req.uri().path();
-    if path == "/_lb/stats" {
-        let json = stats.to_json();
-        let resp = Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "application/json")
-            .header("Access-Control-Allow-Origin", "*")
-            .body(http_body_util::Full::new(Bytes::from(json)).map_err(|never| match never {}).boxed())
-            .unwrap();
-        return Ok(resp);
-    }
-    if path == "/_lb/" || path == "/_lb" {
-        let html = stats::dashboard_html();
-        let resp = Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "text/html; charset=utf-8")
-            .body(http_body_util::Full::new(Bytes::from(html)).map_err(|never| match never {}).boxed())
-            .unwrap();
-        return Ok(resp);
+    if ctx.stats_on_main {
+        if let Some(resp) = stats_response(req.uri().path(), &ctx.stats) {
+            return Ok(resp);
+        }
     }
 
     // Extract host from Host header
@@ -344,27 +376,21 @@ async fn handle_request(
         .unwrap_or("")
         .to_string();
 
-    let group = match registry.find_group(&host) {
+    let group = match ctx.registry.find_group(&host) {
         Some(g) => g,
         None => {
             debug!(host = %host, "No route for host");
-            let resp = Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(empty_body())
-                .unwrap();
-            return Ok(resp);
+            return Ok(status_response(StatusCode::NOT_FOUND));
         }
     };
 
+    // No healthy, non-draining backend with spare capacity: answer
+    // immediately rather than queueing.
     let backend = match group.select_backend() {
         Some(b) => b,
         None => {
-            throttled!(group.no_backend, warn, client = %peer, host = %host, "No healthy backend available");
-            let resp = Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(empty_body())
-                .unwrap();
-            return Ok(resp);
+            throttled!(group.no_backend, warn, client = %conn.peer, host = %host, "No healthy backend available");
+            return Ok(status_response(StatusCode::SERVICE_UNAVAILABLE));
         }
     };
 
@@ -375,67 +401,15 @@ async fn handle_request(
     // WebSocket upgrade or plain HTTP — every route handles both
     if is_websocket_upgrade(&req) {
         debug!(
-            client = %peer,
+            client = %conn.peer,
             backend = %backend.url,
             active = backend.active_connections.load(std::sync::atomic::Ordering::Relaxed),
             "Routing WebSocket connection"
         );
-
-        let sec_websocket_key = req
-            .headers()
-            .get("Sec-WebSocket-Key")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-
-        let accept_key = compute_accept_key(&sec_websocket_key);
-
-        let existing_xff = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-
-        // Preserve the request path+query for the backend WebSocket dial.
-        let path_and_query = req
-            .uri()
-            .path_and_query()
-            .map(|pq| pq.as_str().to_string())
-            .unwrap_or_else(|| "/".to_string());
-
-        let mut response_builder = Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .header("Upgrade", "websocket")
-            .header("Connection", "Upgrade")
-            .header("Sec-WebSocket-Accept", accept_key);
-
-        if let Some(protocol) = req.headers().get("Sec-WebSocket-Protocol") {
-            response_builder =
-                response_builder.header("Sec-WebSocket-Protocol", protocol.clone());
-        }
-
-        let response = response_builder.body(empty_body()).unwrap();
-
-        let client_ip = peer.to_string();
-        tokio::spawn(async move {
-            match hyper::upgrade::on(&mut req).await {
-                Ok(upgraded) => {
-                    proxy::proxy_websocket(upgraded, backend, client_ip, existing_xff, path_and_query).await;
-                }
-                Err(e) => {
-                    throttled!(UPGRADE_ERRORS, error, error = %e, "WebSocket upgrade failed");
-                }
-            }
-        });
-
-        Ok(response)
+        http_proxy::proxy_upgrade(req, backend, conn, ctx.connect_timeout).await
     } else {
-        http_proxy::proxy_http(req, backend, http_client, peer).await
+        http_proxy::proxy_http(req, backend, ctx.http_client.clone(), conn).await
     }
-}
-
-fn empty_body() -> BoxBody<Bytes, hyper::Error> {
-    Empty::new().map_err(|never| match never {}).boxed()
 }
 
 fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
@@ -448,194 +422,94 @@ fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
 
     let has_connection_upgrade = req
         .headers()
-        .get("connection")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
             v.split(',')
                 .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
-        })
-        .unwrap_or(false);
+        });
 
     has_upgrade && has_connection_upgrade
 }
 
-/// Compute the Sec-WebSocket-Accept header value per RFC 6455.
-fn compute_accept_key(key: &str) -> String {
-    let magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    let mut hasher = Sha1::new();
-    hasher.update(key.as_bytes());
-    hasher.update(magic.as_bytes());
-    let hash = hasher.finalize();
-    base64_encode(&hash)
+/// SIGHUP listener, registered once at startup so no SIGHUP is missed (or,
+/// before registration, kills the process) between reloads.
+struct SighupListener {
+    #[cfg(unix)]
+    inner: Option<tokio::signal::unix::Signal>,
 }
 
-// Minimal SHA-1 implementation (RFC 3174)
-struct Sha1 {
-    state: [u32; 5],
-    buffer: Vec<u8>,
-    total_len: u64,
-}
-
-impl Sha1 {
+impl SighupListener {
     fn new() -> Self {
-        Self {
-            state: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0],
-            buffer: Vec::new(),
-            total_len: 0,
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        self.buffer.extend_from_slice(data);
-        self.total_len += data.len() as u64;
-    }
-
-    fn finalize(mut self) -> [u8; 20] {
-        let bit_len = self.total_len * 8;
-        self.buffer.push(0x80);
-        while self.buffer.len() % 64 != 56 {
-            self.buffer.push(0);
-        }
-        self.buffer.extend_from_slice(&bit_len.to_be_bytes());
-
-        let buffer = std::mem::take(&mut self.buffer);
-        for block in buffer.chunks_exact(64) {
-            self.process_block(block);
-        }
-
-        let mut result = [0u8; 20];
-        for (i, &s) in self.state.iter().enumerate() {
-            result[i * 4..i * 4 + 4].copy_from_slice(&s.to_be_bytes());
-        }
-        result
-    }
-
-    fn process_block(&mut self, block: &[u8]) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e] = self.state;
-
-        for i in 0..80 {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let inner = match signal(SignalKind::hangup()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    warn!(error = %e, "Cannot install SIGHUP handler; reload via file change only");
+                    None
+                }
             };
-
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(w[i]);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
+            Self { inner }
         }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
 
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
+    /// Resolves on the next SIGHUP; never resolves where there is none.
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        if let Some(s) = self.inner.as_mut() {
+            if s.recv().await.is_some() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
     }
 }
 
-fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::new();
-    let chunks = data.chunks(3);
-    for chunk in chunks {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        result.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        result.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(CHARS[(triple & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
-}
-
-/// Future that resolves whenever a SIGHUP arrives on Unix.
-/// On non-Unix targets this returns a future that never resolves, so the
-/// `tokio::select!` in the reload loop effectively only watches the file
-/// mtime poll on those platforms.
-#[cfg(unix)]
-async fn wait_sighup() {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut s = match signal(SignalKind::hangup()) {
-        Ok(s) => s,
-        Err(_) => {
-            std::future::pending::<()>().await;
-            return;
-        }
-    };
-    s.recv().await;
-}
-
-#[cfg(not(unix))]
-async fn wait_sighup() {
-    std::future::pending::<()>().await;
+/// What the mtime poll compares. Size is included so an edit within the
+/// filesystem's mtime granularity is still noticed. When the file is replaced
+/// by rename (vim, sed -i, most editors), mtime changes too.
+fn config_fingerprint(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 /// Reload config when triggered by SIGHUP or when the config file changes (polled every 10s).
+///
+/// A config that fails to parse or validate is logged and ignored; the
+/// previous config keeps running. Existing connections are never touched by
+/// a reload: backends that are removed or set to drain keep serving the
+/// connections they already have.
 async fn config_reload_loop(
     config_path: &Path,
     registry: &BackendRegistry,
-    _health_tx: &watch::Sender<config::HealthConfig>,
     tls_resolver: Option<&ReloadableCertResolver>,
+    mut sighup: SighupListener,
 ) {
-    // Track last known modification time
-    let mut last_modified = std::fs::metadata(config_path)
-        .and_then(|m| m.modified())
-        .ok();
+    let mut last_seen = config_fingerprint(config_path);
 
-    let mut poll_interval = tokio::time::interval(std::time::Duration::from_secs(10));
+    let mut poll_interval = tokio::time::interval(Duration::from_secs(10));
     poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let reason = tokio::select! {
             _ = poll_interval.tick() => {
-                // Check if file modification time changed
-                let current_modified = std::fs::metadata(config_path)
-                    .and_then(|m| m.modified())
-                    .ok();
-                if current_modified == last_modified {
+                let current = config_fingerprint(config_path);
+                if current == last_seen {
                     continue;
                 }
-                last_modified = current_modified;
+                last_seen = current;
                 "config file changed"
             }
-            _ = wait_sighup() => {
-                // Update last_modified so we don't double-reload on next poll tick
-                last_modified = std::fs::metadata(config_path)
-                    .and_then(|m| m.modified())
-                    .ok();
+            _ = sighup.recv() => {
+                // Update so we don't double-reload on next poll tick
+                last_seen = config_fingerprint(config_path);
                 "SIGHUP"
             }
         };
