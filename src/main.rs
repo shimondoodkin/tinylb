@@ -269,6 +269,7 @@ async fn accept_loop(listener: TcpListener, acceptor: Option<TlsAcceptor>, ctx: 
             }
         };
         let _ = tcp_stream.set_nodelay(true);
+        http_proxy::set_keepalive(&tcp_stream);
         let ctx = Arc::clone(&ctx);
         let acceptor = acceptor.clone();
 

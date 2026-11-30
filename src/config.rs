@@ -122,6 +122,20 @@ impl LbConfig {
         if self.routes.is_empty() {
             return Err("config has no [[routes]]; refusing to run with an empty routing table".into());
         }
+        self.server
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| format!("server.bind {:?}: {}", self.server.bind, e))?;
+        if let Some(b) = &self.stats.bind {
+            b.parse::<std::net::SocketAddr>()
+                .map_err(|e| format!("stats.bind {:?}: {}", b, e))?;
+        }
+        let mut hosts = std::collections::HashSet::new();
+        for r in &self.routes {
+            if !hosts.insert(r.host.to_ascii_lowercase()) {
+                return Err(format!("duplicate route host {:?}", r.host));
+            }
+        }
         if self.server.connect_timeout_secs == 0 {
             return Err("server.connect_timeout_secs must be > 0".into());
         }
@@ -136,9 +150,13 @@ impl LbConfig {
                     .parse::<hyper::Uri>()
                     .ok()
                     .filter(|u| u.authority().is_some())
-                    .filter(|u| matches!(u.scheme_str(), Some("http" | "https" | "ws" | "wss")))
+                    .filter(|u| matches!(u.scheme_str(), Some("http" | "ws")))
                     .ok_or_else(|| {
-                        format!("backend url {:?} must be an absolute http:// URL, e.g. http://host:3000", b.url)
+                        format!(
+                            "backend url {:?} must be an absolute http:// URL, e.g. http://host:3000 \
+                             (TLS to backends, https:// / wss://, is not supported)",
+                            b.url
+                        )
                     })?;
                 check_health_path(&b.health_path, &b.url)?;
             }
@@ -226,5 +244,10 @@ mod tests {
         assert!(parse("", &ROUTE.replace("a.com", "api.*.a.com")).is_err());
         assert!(parse("", &format!("{}health_path = \"x\"\n", ROUTE)).unwrap_err().contains("must start with '/'"));
         assert!(parse("connect_timeout_secs = 0", ROUTE).is_err());
+        assert!(parse("", &ROUTE.replace("http://", "https://")).unwrap_err().contains("not supported"));
+        assert!(parse("", &ROUTE.replace("http://", "wss://")).is_err());
+        assert!(parse("", &ROUTE.replace("http://", "ws://")).is_ok());
+        assert!(parse("", &format!("{}{}", ROUTE, ROUTE.replace("a.com", "A.com"))).unwrap_err().contains("duplicate"));
+        assert!(parse("", &format!("[stats]\nbind = \"nope\"\n{}", ROUTE)).unwrap_err().contains("stats.bind"));
     }
 }

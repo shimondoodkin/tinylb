@@ -45,6 +45,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
   between reloads could be missed, and one sent during startup killed the
   process.
 - The config mtime poll also compares file size.
+- TCP keepalive on client and backend sockets: tunnels of peers that vanished
+  without closing (phones losing network) are freed after ~2 min.
+- A backend gets 30s to answer a WebSocket upgrade request.
+- Also rejected: duplicate route hosts (on reload the later one silently
+  replaced the earlier one's backends), invalid `server.bind`/`stats.bind`,
+  and `https://`/`wss://` backend URLs, which never worked: health checks
+  marked them healthy while every proxied request failed.
 - Examples mount the config directory instead of the single `lb.toml` file.
 
 ### Fixed

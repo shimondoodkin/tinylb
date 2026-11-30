@@ -110,7 +110,7 @@ Open `http://localhost:8080/_lb/` for the stats dashboard.
 
 | Field | Default | Description |
 |---|---|---|
-| `url` | required | Backend URL, e.g. `http://10.0.0.5:3000` (use `http://`; tinylb upgrades to WS when needed) |
+| `url` | required | Backend URL, e.g. `http://10.0.0.5:3000` (use `http://`; tinylb upgrades to WS when needed). `https://`/`wss://` backends are not supported and are rejected. |
 | `max_connections` | `5000` | Hard cap on concurrent connections per backend |
 | `drain` | `false` | If true, no new connections are routed here; existing connections finish naturally |
 | `health_path` | route's `health_path` | Health-check path for this backend only; overrides the route's. |
@@ -154,7 +154,9 @@ Like any `X-Forwarded-*` header, the incoming parts are only as trustworthy as w
 
 ## Long-lived connections
 
-tinylb has no idle timeout and no max-age for proxied connections. A WebSocket or SSE stream stays open for as long as the client and the backend keep it open, through config reloads, even if its backend is set to `drain = true`, removed from the config, or marked unhealthy by a health check. Those only affect where *new* connections go. If you need dead mobile clients to be noticed, have the app send WebSocket pings.
+tinylb has no idle timeout and no max-age for proxied connections. A WebSocket or SSE stream stays open for as long as the client and the backend keep it open, through config reloads, even if its backend is set to `drain = true`, removed from the config, or marked unhealthy by a health check. Those only affect where *new* connections go. Client and backend sockets use TCP keepalive (probe after 60s idle, give up after ~2 min of no answer), so a phone that drops off the network without closing its socket frees its tunnel instead of holding it forever; live connections are unaffected. A backend gets 30s to answer a WebSocket upgrade request.
+
+`docker stop` / SIGTERM exits immediately and closes all open connections. For a rolling deploy of *tinylb itself*, clients reconnect; for backends, use drain mode below.
 
 When no backend is available, requests are answered immediately: `503` when every backend is unhealthy, draining, or at `max_connections`; `502` when the chosen backend refuses the connection, or doesn't accept it within `connect_timeout_secs`. WebSocket upgrades get the same `502`/`503`, and a backend that rejects an upgrade (for example `401`) has its response passed through to the client.
 

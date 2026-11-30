@@ -18,6 +18,21 @@ use tracing::{debug, info};
 
 use crate::backends::{Backend, ConnectionGuard};
 
+/// How long a backend may take to answer a WebSocket upgrade request (after
+/// the TCP connect). Only the handshake: an established tunnel has no timeout.
+const UPGRADE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Enable TCP keepalive so a peer that vanished without FIN/RST (a phone
+/// dropping off the network) is detected in ~2 minutes and its tunnel freed,
+/// instead of being held forever. Live connections are never affected.
+pub fn set_keepalive(stream: &TcpStream) {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(6);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
+}
+
 pub type HttpClient = Client<hyper_util::client::legacy::connect::HttpConnector, Incoming>;
 
 /// Facts about the client connection a request arrived on.
@@ -203,9 +218,11 @@ pub async fn proxy_http(
     };
 
     let (mut parts, body) = req.into_parts();
-    parts.uri = format!("{}://{}{}", scheme, authority, path_and_query(&parts.uri))
-        .parse()
-        .unwrap();
+    parts.uri = match format!("{}://{}{}", scheme, authority, path_and_query(&parts.uri)).parse() {
+        Ok(u) => u,
+        // e.g. `OPTIONS *` (asterisk-form) can't be made absolute.
+        Err(_) => return Ok(status_response(StatusCode::BAD_REQUEST)),
+    };
     prepare_forward_headers(&mut parts, &authority, &conn, false);
 
     debug!(backend = %backend.url, "Proxying HTTP request");
@@ -270,7 +287,10 @@ pub async fn proxy_upgrade(
 
     let client_upgrade = hyper::upgrade::on(&mut req);
     let (mut parts, body) = req.into_parts();
-    parts.uri = path_and_query(&parts.uri).parse().unwrap();
+    parts.uri = match path_and_query(&parts.uri).parse() {
+        Ok(u) => u,
+        Err(_) => return Ok(status_response(StatusCode::BAD_REQUEST)),
+    };
     prepare_forward_headers(&mut parts, &authority, &conn, true);
 
     let addr = format!("{}:{}", authority.host(), authority.port_u16().unwrap_or(80));
@@ -280,6 +300,7 @@ pub async fn proxy_upgrade(
         Err(_) => fail!(timeout_secs = connect_timeout.as_secs(), "Timed out connecting to backend WebSocket"),
     };
     let _ = tcp.set_nodelay(true);
+    set_keepalive(&tcp);
 
     let (mut sender, backend_conn) = match hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await {
         Ok(v) => v,
@@ -289,9 +310,15 @@ pub async fn proxy_upgrade(
         let _ = backend_conn.with_upgrades().await;
     });
 
-    let mut resp = match sender.send_request(Request::from_parts(parts, body)).await {
-        Ok(r) => r,
-        Err(e) => fail!(error = %e, "Backend WebSocket handshake failed"),
+    let mut resp = match tokio::time::timeout(
+        UPGRADE_RESPONSE_TIMEOUT,
+        sender.send_request(Request::from_parts(parts, body)),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => fail!(error = %e, "Backend WebSocket handshake failed"),
+        Err(_) => fail!("Backend did not answer WebSocket upgrade within 30s"),
     };
     if let Some(suppressed) = backend.ws_errors.on_success() {
         info!(backend = %backend.url, suppressed, "Backend WebSocket connections succeeding again");
